@@ -1,6 +1,7 @@
 package com.cateringbox.service;
 
 import com.cateringbox.dto.CreateOrderRequest;
+import com.cateringbox.dto.DailyReportResponse;
 import com.cateringbox.exception.ApiException;
 import com.cateringbox.model.MealOrder;
 import com.cateringbox.model.MenuItem;
@@ -24,6 +25,8 @@ public class MealOrderService {
   public static final int MAX_MODIFY_COUNT = 2;
   public static final int MAX_ADDED_QUANTITY = 30;
   public static final int FULL_PRICE_TIER_BOXES = 10;
+  public static final int LATE_WAIVER_MINUTES = 30;
+  public static final int MAX_SERVICE_FEE = 150_000;
   private static final List<OrderStatus> HOLDING_STATUSES =
       List.of(OrderStatus.PENDING, OrderStatus.CONFIRMED, OrderStatus.DELIVERED);
 
@@ -49,6 +52,26 @@ public class MealOrderService {
     long fullPart = (long) fullPriceBoxes * unitPrice;
     long discountedPart = ((long) discountedBoxes * unitPrice * 90L + 50L) / 100L;
     return Math.toIntExact(fullPart + discountedPart);
+  }
+
+  public static int calculateServiceFee(int subtotal, int lateMinutes) {
+    if (lateMinutes >= LATE_WAIVER_MINUTES) {
+      return 0;
+    }
+    long rawCeil = ((subtotal * 5L + 99_999L) / 100_000L) * 1_000L;
+    return (int) Math.min(rawCeil, MAX_SERVICE_FEE);
+  }
+
+  public static int calculateVatAmount(int subtotal, int serviceFee) {
+    long base = (long) subtotal + serviceFee;
+    return (int) (((base * 8L + 50_000L) / 100_000L) * 1_000L);
+  }
+
+  public static int calculateFillRatePercent(int deliveredQuantity, int totalDailyLimit) {
+    if (totalDailyLimit <= 0) {
+      return 0;
+    }
+    return (int) (((long) deliveredQuantity * 200L + totalDailyLimit) / (2L * totalDailyLimit));
   }
 
   public LocalDate getToday() {
@@ -222,5 +245,55 @@ public class MealOrderService {
     List<QuantityIncreaseHistory> history =
         quantityIncreaseHistoryRepository.findByOrderIdOrderByIdAsc(orderId);
     return Map.of("order", order, "history", history);
+  }
+
+  @Transactional
+  public MealOrder deliverOrder(Long orderId, Integer lateMinutesInput) {
+    int lateMinutes = lateMinutesInput == null ? 0 : lateMinutesInput;
+    if (lateMinutes < 0) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "lateMinutes must be an integer >= 0");
+    }
+    MealOrder order = findOrder(orderId);
+    if (order.getStatus() != OrderStatus.CONFIRMED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only CONFIRMED orders can be delivered");
+    }
+    LocalDate today = getToday();
+    if (!order.getDeliveryDate().equals(today)) {
+      throw new ApiException(
+          HttpStatus.CONFLICT, "Order can only be delivered on its scheduled delivery date (today)");
+    }
+
+    int subtotal = order.getBaseAmount() + order.getAddedAmount();
+    int serviceFee = calculateServiceFee(subtotal, lateMinutes);
+    int vatAmount = calculateVatAmount(subtotal, serviceFee);
+    int totalAmount = subtotal + serviceFee + vatAmount;
+
+    order.setLateMinutes(lateMinutes);
+    order.setServiceFee(serviceFee);
+    order.setVatAmount(vatAmount);
+    order.setTotalAmount(totalAmount);
+    order.setStatus(OrderStatus.DELIVERED);
+    order.setDeliveredDate(today);
+    return mealOrderRepository.save(order);
+  }
+
+  public DailyReportResponse getDailyReport(String rawDate) {
+    LocalDate date = parseStrictDate(rawDate, "date");
+    List<MealOrder> deliveredOrders =
+        mealOrderRepository.findByDeliveryDateAndStatusOrderByIdAsc(date, OrderStatus.DELIVERED);
+    int deliveredOrderCount = deliveredOrders.size();
+    int deliveredQuantity = deliveredOrders.stream().mapToInt(MealOrder::getQuantity).sum();
+    long totalRevenue = deliveredOrders.stream().mapToLong(MealOrder::getTotalAmount).sum();
+    int totalDailyLimit =
+        menuItemRepository.findAllByOrderByIdAsc().stream().mapToInt(MenuItem::getDailyLimit).sum();
+    int fillRatePercent = calculateFillRatePercent(deliveredQuantity, totalDailyLimit);
+
+    return new DailyReportResponse(
+        date.toString(),
+        deliveredOrderCount,
+        deliveredQuantity,
+        totalDailyLimit,
+        fillRatePercent,
+        totalRevenue);
   }
 }
